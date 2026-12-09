@@ -4,23 +4,24 @@
   var section = document.querySelector('.galeria-carrossel');
   if (!section) return;
 
-  var reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
-  var desktopQuery = window.matchMedia('(min-width: 769px) and (hover: hover) and (pointer: fine)');
-  var reduceMotion = reducedMotionQuery.matches;
+  var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var canHover = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-  var canDragRows = desktopQuery.matches;
+  var canDragRows = canHover && window.matchMedia('(min-width: 769px)').matches;
   var row1 = section.querySelector('.galeria-carrossel__row--1');
   var row2 = section.querySelector('.galeria-carrossel__row--2');
+  var pointerMoved = false;
   var suppressNextClick = false;
   var pendingClickCard = null;
   var pendingClickTimer = 0;
   var activeRowDrag = null;
+  var isSectionHovering = false;
   var rowStates = [];
-  var galleryTrigger = null;
-  var stage = document.createElement('div');
-  stage.className = 'galeria-carrossel__stage';
-  if (row1 || row2) (row1 || row2).before(stage);
+  var lastFrameTime = 0;
+  var rowAnimationFrame = 0;
+  var rowDuration = 32;
   var lightboxImagePromises = {};
+  var isSectionInView = typeof window.IntersectionObserver === 'undefined';
+  var isPageVisible = !document.hidden;
 
   function preloadLightboxImage(src) {
     if (!src) return Promise.resolve(src);
@@ -58,15 +59,14 @@
   function attachHoverPan(card) {
     var win = card.querySelector('.galeria-card__window');
     var img = card.querySelector('.galeria-card__img');
-    if (!win || !img) return;
+    if (!win || !img || !canHover) return;
 
     card.addEventListener('pointerenter', function () {
-      if (!canHover) return;
       preloadLightboxImage(img.getAttribute('data-full-src') || img.currentSrc || img.src);
     }, { passive: true });
 
     card.addEventListener('mouseenter', function () {
-      if (reduceMotion || !canHover) return;
+      if (reduceMotion) return;
 
       var winH = win.offsetHeight;
       var renderedW = win.offsetWidth;
@@ -89,154 +89,173 @@
 
   section.querySelectorAll('.galeria-card').forEach(attachHoverPan);
 
+  [row1, row2].forEach(function (row) {
+    if (!row) return;
+
+    Array.from(row.children).forEach(function (card) {
+      var clone = card.cloneNode(true);
+      clone.setAttribute('aria-hidden', 'true');
+      clone.querySelectorAll('.galeria-card__open').forEach(function (button) {
+        button.setAttribute('tabindex', '-1');
+      });
+      row.appendChild(clone);
+      attachHoverPan(clone);
+    });
+  });
+
+  function getLoopDistance(row) {
+    return Math.max(0, row.scrollWidth / 2);
+  }
+
+  function getReferenceTravel() {
+    return Math.max(1, section.clientWidth / 2);
+  }
+
+  function normalizeOffset(state) {
+    if (!state.loop) return 0;
+
+    while (state.offset <= -state.loop) {
+      state.offset += state.loop;
+    }
+
+    while (state.offset > 0) {
+      state.offset -= state.loop;
+    }
+
+    return state.offset;
+  }
+
   function renderRow(state) {
-    state.offset = Math.max(-state.travel, Math.min(0, state.offset));
+    normalizeOffset(state);
     state.row.style.transform = 'translate3d(' + state.offset.toFixed(2) + 'px, 0, 0)';
   }
 
-  function updateRowProgress(state, trigger) {
-    state.offset = -state.travel * (state.direction < 0 ? trigger.progress : 1 - trigger.progress);
+  function refreshRowMetrics(state, isInitial) {
+    var oldLoop = state.loop || 0;
+    var oldOffset = state.offset || 0;
+
+    state.loop = getLoopDistance(state.row);
+    state.speed = getReferenceTravel() / state.duration;
+
+    if (isInitial) {
+      state.offset = state.direction > 0 ? -state.loop : 0;
+    } else if (oldLoop && state.loop) {
+      state.offset = (oldOffset / oldLoop) * state.loop;
+    }
+
     renderRow(state);
   }
 
-  function createRowState(row, direction, index) {
-    var viewport = document.createElement('div');
-    viewport.className = 'galeria-carrossel__viewport';
-    viewport.setAttribute('role', 'region');
-    viewport.setAttribute('aria-label', 'Sites e interfaces, linha ' + index);
-    viewport.setAttribute('tabindex', '0');
-    stage.appendChild(viewport);
-    viewport.appendChild(row);
-
+  function createRowState(row, direction, duration) {
     var state = {
       row: row,
-      viewport: viewport,
       direction: direction,
-      travel: 0,
+      duration: duration,
+      loop: 0,
+      speed: 0,
       offset: 0,
-      trigger: null
+      dragging: false
     };
 
+    row.style.animation = 'none';
     rowStates.push(state);
-    row.addEventListener('dragstart', function (event) {
-      event.preventDefault();
-    });
-    row.addEventListener('pointerdown', startRowDrag);
-    row.addEventListener('pointermove', moveRowDrag);
-    row.addEventListener('pointerup', endRowDrag);
-    row.addEventListener('pointercancel', endRowDrag);
-    row.addEventListener('lostpointercapture', endRowDrag);
+    refreshRowMetrics(state, true);
+    return state;
+  }
 
-    viewport.addEventListener('keydown', function (event) {
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (canDragRows) {
+    if (row1) createRowState(row1, -1, rowDuration);
+    if (row2) createRowState(row2, 1, rowDuration);
+  }
 
-      var offset = state.trigger ? state.offset : -row.scrollLeft;
-      var step = row.clientWidth * 0.75;
-      if (event.key === 'ArrowRight') offset -= step;
-      else if (event.key === 'ArrowLeft') offset += step;
-      else if (event.key === 'Home') offset = 0;
-      else if (event.key === 'End') offset = -(row.scrollWidth - row.clientWidth);
-      else return;
+  function canRunSectionAnimation() {
+    return isSectionInView && isPageVisible;
+  }
 
-      event.preventDefault();
-      scrollToRowOffset(state, offset);
-    });
+  function canRunRowLoop() {
+    return canRunSectionAnimation() && !reduceMotion && canDragRows && !isSectionHovering;
+  }
 
-    viewport.addEventListener('focusin', function (event) {
-      var card = event.target.closest('.galeria-card');
-      if (!card || !state.trigger) return;
+  function setCssAnimationState() {
+    var playState = canRunSectionAnimation() && !reduceMotion ? 'running' : 'paused';
 
-      // O foco em um cartão fora da tela deve acompanhar o mesmo progresso do scroll.
-      viewport.scrollLeft = 0;
-      var cardRect = card.getBoundingClientRect();
-      var rowRect = row.getBoundingClientRect();
-      var viewportRect = viewport.getBoundingClientRect();
-      if (cardRect.left >= viewportRect.left + 16 && cardRect.right <= viewportRect.right - 16) return;
-
-      scrollToRowOffset(state, (row.clientWidth - cardRect.width) / 2 - (cardRect.left - rowRect.left));
+    [row1, row2].forEach(function (row) {
+      if (row) row.style.animationPlayState = playState;
     });
   }
 
-  function syncScrollRows() {
-    reduceMotion = reducedMotionQuery.matches;
-    canDragRows = desktopQuery.matches;
-    canHover = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-    activeRowDrag = null;
-
-    if (galleryTrigger) galleryTrigger.kill();
-    galleryTrigger = null;
-    stage.classList.remove('is-scroll-driven');
-
-    rowStates.forEach(function (state) {
-      state.trigger = null;
-      state.row.classList.remove('is-dragging');
-      state.row.style.removeProperty('transform');
-      state.row.scrollLeft = 0;
-    });
-
-    if (canDragRows && !reduceMotion && window.gsap && window.ScrollTrigger) {
-      window.gsap.registerPlugin(window.ScrollTrigger);
-      stage.classList.add('is-scroll-driven');
-
-      function measure() {
-        rowStates.forEach(function (state) {
-          state.travel = Math.max(0, state.row.scrollWidth - state.row.clientWidth);
-        });
-      }
-
-      function updateRows(trigger) {
-        rowStates.forEach(function (state) {
-          updateRowProgress(state, trigger);
-        });
-      }
-
-      measure();
-
-      // As duas linhas compartilham o mesmo trecho de rolagem e permanecem visíveis juntas.
-      galleryTrigger = window.ScrollTrigger.create({
-        id: 'galeria-carrosseis',
-        trigger: stage,
-        start: function () {
-          return 'top ' + Math.max(24, Math.round((window.innerHeight - stage.offsetHeight) / 2)) + 'px';
-        },
-        end: function () {
-          return '+=' + Math.max.apply(null, [1].concat(rowStates.map(function (state) { return state.travel; })));
-        },
-        pin: true,
-        pinSpacing: true,
-        onRefreshInit: measure,
-        onRefresh: updateRows,
-        onUpdate: updateRows
-      });
-
-      rowStates.forEach(function (state) {
-        state.trigger = galleryTrigger;
-      });
+  function stopRowLoop() {
+    if (rowAnimationFrame) {
+      window.cancelAnimationFrame(rowAnimationFrame);
+      rowAnimationFrame = 0;
     }
 
-    if (window.ScrollTrigger) window.ScrollTrigger.refresh();
+    lastFrameTime = 0;
   }
 
-  function scrollToRowOffset(state, offset) {
-    var travel = state.trigger ? state.travel : Math.max(0, state.row.scrollWidth - state.row.clientWidth);
-    offset = Math.max(-travel, Math.min(0, offset));
-    if (!state.trigger) {
-      state.row.scrollLeft = -offset;
+  function startRowLoop() {
+    if (!canRunRowLoop() || rowAnimationFrame) return;
+    lastFrameTime = 0;
+    rowAnimationFrame = window.requestAnimationFrame(animateRows);
+  }
+
+  function syncSectionAnimation() {
+    setCssAnimationState();
+
+    if (canRunRowLoop()) {
+      startRowLoop();
+    } else {
+      stopRowLoop();
+    }
+  }
+
+  function animateRows(now) {
+    rowAnimationFrame = 0;
+
+    if (!canRunRowLoop()) {
+      lastFrameTime = 0;
       return;
     }
 
-    var progress = travel ? -offset / travel : 0;
-    if (state.direction > 0) progress = 1 - progress;
-    var target = state.trigger.start + progress * (state.trigger.end - state.trigger.start);
-    if (window.__lenis) window.__lenis.scrollTo(target, { immediate: true });
-    else window.scrollTo({ top: target, behavior: 'instant' });
+    var delta = lastFrameTime ? (now - lastFrameTime) / 1000 : 0;
+    lastFrameTime = now;
+
+    if (delta > 0) {
+      rowStates.forEach(function (state) {
+        if (state.dragging) return;
+        state.offset += state.direction * state.speed * delta;
+        renderRow(state);
+      });
+    }
+
+    rowAnimationFrame = window.requestAnimationFrame(animateRows);
   }
 
-  if (row1) createRowState(row1, -1, 1);
-  if (row2) createRowState(row2, 1, 2);
-  desktopQuery.addEventListener('change', syncScrollRows);
-  reducedMotionQuery.addEventListener('change', syncScrollRows);
-  syncScrollRows();
+  if (canDragRows) {
+    section.addEventListener('mouseenter', function () {
+      isSectionHovering = true;
+      syncSectionAnimation();
+    });
+
+    section.addEventListener('mouseleave', function () {
+      isSectionHovering = false;
+      syncSectionAnimation();
+    });
+  }
+
+  if (typeof window.IntersectionObserver !== 'undefined') {
+    new window.IntersectionObserver(function (entries) {
+      isSectionInView = entries[0].isIntersecting;
+      syncSectionAnimation();
+    }).observe(section);
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    isPageVisible = !document.hidden;
+    syncSectionAnimation();
+  });
+
+  syncSectionAnimation();
 
   function getStateForRow(row) {
     return rowStates.find(function (state) {
@@ -273,12 +292,14 @@
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      startOffset: state.trigger ? state.offset : -row.scrollLeft,
+      startOffset: state.offset,
       moved: false
     };
 
+    pointerMoved = false;
     suppressNextClick = false;
     setPendingClickCard(e.target.closest('.galeria-card'));
+    state.dragging = true;
     row.classList.add('is-dragging');
 
     if (row.setPointerCapture) {
@@ -295,20 +316,24 @@
     dx = e.clientX - activeRowDrag.startX;
     dy = e.clientY - activeRowDrag.startY;
 
-    if (Math.abs(dx) > 6 && Math.abs(dx) >= Math.abs(dy)) {
+    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
       activeRowDrag.moved = true;
+      pointerMoved = true;
     }
 
     if (!activeRowDrag.moved) return;
 
     e.preventDefault();
-    scrollToRowOffset(activeRowDrag.state, activeRowDrag.startOffset + dx);
+    activeRowDrag.state.offset = activeRowDrag.startOffset + dx;
+    renderRow(activeRowDrag.state);
   }
 
   function endRowDrag(e) {
     if (!activeRowDrag || activeRowDrag.pointerId !== e.pointerId) return;
 
+    activeRowDrag.state.dragging = false;
     activeRowDrag.state.row.classList.remove('is-dragging');
+    renderRow(activeRowDrag.state);
 
     if (activeRowDrag.moved) {
       clearPendingClickCard();
@@ -318,7 +343,26 @@
       }, 150);
     }
 
+    pointerMoved = false;
     activeRowDrag = null;
+  }
+
+  if (canDragRows) {
+    rowStates.forEach(function (state) {
+      state.row.addEventListener('dragstart', function (e) {
+        e.preventDefault();
+      });
+      state.row.addEventListener('pointerdown', startRowDrag);
+      state.row.addEventListener('pointermove', moveRowDrag);
+      state.row.addEventListener('pointerup', endRowDrag);
+      state.row.addEventListener('pointercancel', endRowDrag);
+    });
+
+    window.addEventListener('resize', function () {
+      rowStates.forEach(function (state) {
+        refreshRowMetrics(state, false);
+      });
+    }, { passive: true });
   }
 
   var lightbox = document.getElementById('galeriaLightbox');
